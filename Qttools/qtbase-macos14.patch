@@ -1,0 +1,142 @@
+Qt 6.12 supports macOS 14.4 and newer. It needs that only for os_sync_wait_on_address () in QtCore's futex, where
+below 14.4 the kernel's ulock calls take its place (libc++ uses them for std::atomic::wait), and in the screen grab
+of the Cocoa plugin, whose calls of macOS 14.2 and 14.4 are skipped on older systems. Applied by build-qt-macos.sh.
+
+--- a/src/corelib/thread/qfutex_mac_p.h
++++ b/src/corelib/thread/qfutex_mac_p.h
+@@ -22,6 +22,14 @@
+ 
+ #include <os/os_sync_wait_on_address.h>
+ 
++#include <errno.h>
++#include <stdint.h>
++
++// macOS before 14.4 has no os_sync_wait_on_address (): there the ulock calls of the kernel take its place, which
++// libc++ uses for std::atomic::wait (__ulock_wait2 exists since macOS 11)
++extern "C" int __ulock_wait2(uint32_t operation, void *addr, uint64_t value, uint64_t timeout_ns, uint64_t value2);
++extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
++
+ #define QT_ALWAYS_USE_FUTEX
+ 
+ QT_BEGIN_NAMESPACE
+@@ -30,13 +38,26 @@
+ 
+ constexpr bool futexAvailable() { return true; }
+ 
++constexpr uint32_t UlCompareAndWait = 1;
++constexpr uint32_t UlCompareAndWait64 = 5;
++constexpr uint32_t UlfWakeAll = 0x100;
++
+ template <typename Atomic>
++constexpr uint32_t ulockOperation()
++{
++    return sizeof(typename Atomic::Type) == 8 ? UlCompareAndWait64 : UlCompareAndWait;
++}
++
++template <typename Atomic>
+ inline void futexWait(Atomic &futex, typename Atomic::Type expectedValue)
+ {
+     QtTsan::futexRelease(&futex);
+     static_assert(sizeof(typename Atomic::Type) == 4 || sizeof(typename Atomic::Type) == 8);
+-    os_sync_wait_on_address(&futex, quint64(expectedValue), sizeof(typename Atomic::Type),
+-                            OS_SYNC_WAIT_ON_ADDRESS_NONE);
++    if (__builtin_available(macOS 14.4, *))
++        os_sync_wait_on_address(&futex, quint64(expectedValue), sizeof(typename Atomic::Type),
++                                OS_SYNC_WAIT_ON_ADDRESS_NONE);
++    else
++        __ulock_wait2(ulockOperation<Atomic>(), &futex, quint64(expectedValue), 0, 0);
+     QtTsan::futexAcquire(&futex);
+ }
+ 
+@@ -45,9 +66,17 @@
+ {
+     QtTsan::futexRelease(&futex);
+     static_assert(sizeof(typename Atomic::Type) == 4 || sizeof(typename Atomic::Type) == 8);
+-    int r = os_sync_wait_on_address_with_timeout(
+-            &futex, quint64(expectedValue), sizeof(typename Atomic::Type),
+-            OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, timer.remainingTimeNSecs());
++    int r;
++    if (__builtin_available(macOS 14.4, *)) {
++        r = os_sync_wait_on_address_with_timeout(
++                &futex, quint64(expectedValue), sizeof(typename Atomic::Type),
++                OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, timer.remainingTimeNSecs());
++    } else {
++        // a timeout of 0 waits forever there
++        const qint64 remaining = timer.remainingTimeNSecs();
++        r = __ulock_wait2(ulockOperation<Atomic>(), &futex, quint64(expectedValue),
++                          remaining < 0 ? 0 : remaining == 0 ? 1 : uint64_t(remaining), 0);
++    }
+     QtTsan::futexAcquire(&futex);
+     return r >= 0 || errno != ETIMEDOUT;
+ }
+@@ -56,16 +85,22 @@
+ inline void futexWakeAll(Atomic &futex)
+ {
+     static_assert(sizeof(typename Atomic::Type) == 4 || sizeof(typename Atomic::Type) == 8);
+-    os_sync_wake_by_address_all(&futex, sizeof(typename Atomic::Type),
+-                                OS_SYNC_WAKE_BY_ADDRESS_NONE);
++    if (__builtin_available(macOS 14.4, *))
++        os_sync_wake_by_address_all(&futex, sizeof(typename Atomic::Type),
++                                    OS_SYNC_WAKE_BY_ADDRESS_NONE);
++    else
++        __ulock_wake(ulockOperation<Atomic>() | UlfWakeAll, &futex, 0);
+ }
+ 
+ template <typename Atomic>
+ inline void futexWakeOne(Atomic &futex)
+ {
+     static_assert(sizeof(typename Atomic::Type) == 4 || sizeof(typename Atomic::Type) == 8);
+-    os_sync_wake_by_address_any(&futex, sizeof(typename Atomic::Type),
+-                                OS_SYNC_WAKE_BY_ADDRESS_NONE);
++    if (__builtin_available(macOS 14.4, *))
++        os_sync_wake_by_address_any(&futex, sizeof(typename Atomic::Type),
++                                    OS_SYNC_WAKE_BY_ADDRESS_NONE);
++    else
++        __ulock_wake(ulockOperation<Atomic>(), &futex, 0);
+ }
+ } //namespace QtDarwinFutex
+ 
+--- a/src/plugins/platforms/cocoa/qcocoascreen.mm
++++ b/src/plugins/platforms/cocoa/qcocoascreen.mm
+@@ -645,16 +645,21 @@
+                     // Fall back to capturing only our app, again matching the behavior
+                     // of CGDisplayCreateImageForRect when we don't have permission to
+                     // capture all applications. This also includes the Dock and wallpaper.
+-                    [SCShareableContent getCurrentProcessShareableContentWithCompletionHandler:
+-                        ^(SCShareableContent *content, NSError *error) {
+-                            if (error)
+-                                qCWarning(lcQpaScreen) << "Failed to capture own windows" << error;
+-                            if (content)
+-                                capture(content);
+-                            else
+-                                dispatch_semaphore_signal(sem);
+-                        }
+-                    ];
++                    // (macOS 14.4 and newer; before, nothing is captured without permission)
++                    if (@available(macOS 14.4, *)) {
++                        [SCShareableContent getCurrentProcessShareableContentWithCompletionHandler:
++                            ^(SCShareableContent *content, NSError *error) {
++                                if (error)
++                                    qCWarning(lcQpaScreen) << "Failed to capture own windows" << error;
++                                if (content)
++                                    capture(content);
++                                else
++                                    dispatch_semaphore_signal(sem);
++                            }
++                        ];
++                    } else {
++                        dispatch_semaphore_signal(sem);
++                    }
+                 }
+             ];
+         };
+@@ -682,7 +687,8 @@
+                 initWithDisplay:scDisplay
+                 includingApplications:content.applications
+                 exceptingWindows:@[]] autorelease];
+-            filter.includeMenuBar = YES;
++            if (@available(macOS 14.2, *))
++                filter.includeMenuBar = YES;
+ 
+             SCStreamConfiguration *config = [[SCStreamConfiguration new] autorelease];
+             config.sourceRect = grabRect.toCGRect();

@@ -417,6 +417,13 @@ FodyWeavers.xsd
 !/SDL2_net-2.4.0/
 !/SDL2_ttf-2.24.0/
 !/glew-2.2.0/
+!/patches/
+!/patches/*.patch
+!/build-static-libs.sh
+!/Qttools/
+!/Qttools/*.sh
+!/Qttools/*.patch
+!/Qttools/README.md
 
 /glm/doc
 /glm/.github/workflows

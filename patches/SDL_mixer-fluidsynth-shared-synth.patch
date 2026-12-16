@@ -1,0 +1,198 @@
+diff --git a/src/decoder_fluidsynth.c b/src/decoder_fluidsynth.c
+--- a/src/decoder_fluidsynth.c
++++ b/src/decoder_fluidsynth.c
+@@ -55,6 +55,7 @@
+     MIX_LOADER_FUNCTION(true,int,fluid_sfloader_set_callbacks,(fluid_sfloader_t *,fluid_sfloader_callback_open_t,fluid_sfloader_callback_read_t,fluid_sfloader_callback_seek_t,fluid_sfloader_callback_tell_t,fluid_sfloader_callback_close_t)) \
+     MIX_LOADER_FUNCTION(true,void,fluid_synth_add_sfloader,(fluid_synth_t *, fluid_sfloader_t *)) \
+     MIX_LOADER_FUNCTION(true,int,fluid_synth_sfload,(fluid_synth_t*, const char*, int)) \
++    MIX_LOADER_FUNCTION(true,int,fluid_synth_system_reset,(fluid_synth_t*)) \
+     MIX_LOADER_FUNCTION(true,int,fluid_synth_write_float,(fluid_synth_t*, int, void*, int, int, void*, int, int)) \
+     MIX_LOADER_FUNCTION(true,fluid_sfloader_t *,new_fluid_defsfloader,(fluid_settings_t *settings)) \
+     MIX_LOADER_FUNCTION(true,fluid_player_t*,new_fluid_player,(fluid_synth_t*)) \
+@@ -77,6 +78,12 @@
+ #define MIX_LOADER_MODULE fluidsynth
+ #include "SDL_mixer_loader.h"
+ 
++static fluid_settings_t *shared_settings = NULL;
++static fluid_synth_t *shared_synth = NULL;
++static double shared_samplerate = 0.0;
++static int shared_freq = 0;
++static int shared_users = 0;
++
+ 
+ typedef struct FLUIDSYNTH_AudioData
+ {
+@@ -110,6 +117,12 @@
+ 
+ static void SDLCALL FLUIDSYNTH_quit(void)
+ {
++    if (shared_synth) {
++        fluidsynth.delete_fluid_synth(shared_synth);
++        fluidsynth.delete_fluid_settings(shared_settings);
++        shared_synth = NULL;
++        shared_settings = NULL;
++    }
+     UnloadModule_fluidsynth();
+ }
+ 
+@@ -163,11 +176,14 @@
+     size_t sfdatalen = 0;
+     Uint8 *sfdata = NULL;
+     if (sfio) {
+-        sfdata = (Uint8 *) SDL_LoadFile_IO(sfio, &sfdatalen, false);
++        const bool need_soundfont = !shared_synth || (shared_freq != spec->freq);
++        if (need_soundfont) {
++            sfdata = (Uint8 *) SDL_LoadFile_IO(sfio, &sfdatalen, false);
++        }
+         if (closesfio) {
+             SDL_CloseIO(sfio);
+         }
+-        if (!sfdata) {
++        if (need_soundfont && !sfdata) {
+             return false;
+         }
+     }
+@@ -280,50 +296,71 @@
+     bool copied = false;
+     size_t datalen = 0;
+ 
+-    tdata->settings = fluidsynth.new_fluid_settings();
+-    if (!tdata->settings) {
+-        SDL_SetError("Failed to create FluidSynth settings");
++    if (shared_synth && (shared_freq != spec->freq) && (shared_users == 0)) {
++        fluidsynth.delete_fluid_synth(shared_synth);
++        fluidsynth.delete_fluid_settings(shared_settings);
++        shared_synth = NULL;
++        shared_settings = NULL;
++    }
++
++    if (!shared_synth) {
++        tdata->settings = fluidsynth.new_fluid_settings();
++        if (!tdata->settings) {
++            SDL_SetError("Failed to create FluidSynth settings");
++            goto failed;
++        }
++
++        //fluidsynth.fluid_settings_setint(tdata->settings, "synth.cpu-cores", 2);
++        fluidsynth.fluid_settings_setnum(tdata->settings, "synth.gain", 1.0);
++        fluidsynth.fluid_settings_setnum(tdata->settings, "synth.sample-rate", (double) spec->freq);
++        fluidsynth.fluid_settings_getnum(tdata->settings, "synth.sample-rate", &samplerate);
++
++        // these settings were recommended as good defaults in https://github.com/libsdl-org/SDL_mixer/issues/284
++        fluidsynth.fluid_settings_setnum(tdata->settings, "synth.chorus.depth", 5.0);
++        fluidsynth.fluid_settings_setnum(tdata->settings, "synth.chorus.level", 0.35);
++        fluidsynth.fluid_settings_setnum(tdata->settings, "synth.reverb.damp", 0.4);
++        fluidsynth.fluid_settings_setnum(tdata->settings, "synth.reverb.level", 0.15);
++        fluidsynth.fluid_settings_setnum(tdata->settings, "synth.reverb.width", 4);
++        fluidsynth.fluid_settings_setnum(tdata->settings, "synth.reverb.room-size", 0.6);
++
++        // let custom properties override anything we already set internally. You break it, you buy it!
++        SDL_EnumerateProperties(adata->fluidsynth_props, SetCustomFluidsynthProperties, tdata);
++
++        tdata->synth = fluidsynth.new_fluid_synth(tdata->settings);
++        if (!tdata->synth) {
++            SDL_SetError("Failed to create FluidSynth synthesizer");
++            goto failed;
++        }
++
++        if (adata->sfdata) {
++            fluid_sfloader_t *sfloader = fluidsynth.new_fluid_defsfloader(tdata->settings);
++            if (!sfloader) {
++                SDL_SetError("Failed to create FluidSynth sfloader");
++                goto failed;
++            }
++
++            char fakefname[64];
++            SDL_snprintf(fakefname, sizeof (fakefname), "&FAKESFNAME&%p", SDL_IOFromConstMem(adata->sfdata, adata->sfdatalen));
++            fluidsynth.fluid_sfloader_set_callbacks(sfloader, SoundFontOpen, SoundFontRead, SoundFontSeek, SoundFontTell, SoundFontClose);
++            fluidsynth.fluid_synth_add_sfloader(tdata->synth, sfloader);
++            if (fluidsynth.fluid_synth_sfload(tdata->synth, fakefname, 1) == FLUID_FAILED) {
++                SDL_SetError("Failed to load FluidSynth soundfont");
++                goto failed;
++            }
++        }
++        shared_settings = tdata->settings;
++        shared_synth = tdata->synth;
++        shared_samplerate = samplerate;
++        shared_freq = spec->freq;
++    } else if (shared_freq != spec->freq) {
++        SDL_SetError("FluidSynth synthesizer is in use at another sample rate");
+         goto failed;
+     }
+ 
+-    //fluidsynth.fluid_settings_setint(tdata->settings, "synth.cpu-cores", 2);
+-    fluidsynth.fluid_settings_setnum(tdata->settings, "synth.gain", 1.0);
+-    fluidsynth.fluid_settings_setnum(tdata->settings, "synth.sample-rate", (double) spec->freq);
+-    fluidsynth.fluid_settings_getnum(tdata->settings, "synth.sample-rate", &samplerate);
+-
+-    // these settings were recommended as good defaults in https://github.com/libsdl-org/SDL_mixer/issues/284
+-    fluidsynth.fluid_settings_setnum(tdata->settings, "synth.chorus.depth", 5.0);
+-    fluidsynth.fluid_settings_setnum(tdata->settings, "synth.chorus.level", 0.35);
+-    fluidsynth.fluid_settings_setnum(tdata->settings, "synth.reverb.damp", 0.4);
+-    fluidsynth.fluid_settings_setnum(tdata->settings, "synth.reverb.level", 0.15);
+-    fluidsynth.fluid_settings_setnum(tdata->settings, "synth.reverb.width", 4);
+-    fluidsynth.fluid_settings_setnum(tdata->settings, "synth.reverb.room-size", 0.6);
+-
+-    // let custom properties override anything we already set internally. You break it, you buy it!
+-    SDL_EnumerateProperties(adata->fluidsynth_props, SetCustomFluidsynthProperties, tdata);
+-
+-    tdata->synth = fluidsynth.new_fluid_synth(tdata->settings);
+-    if (!tdata->synth) {
+-        SDL_SetError("Failed to create FluidSynth synthesizer");
+-        goto failed;
+-    }
+-
+-    if (adata->sfdata) {
+-        fluid_sfloader_t *sfloader = fluidsynth.new_fluid_defsfloader(tdata->settings);
+-        if (!sfloader) {
+-            SDL_SetError("Failed to create FluidSynth sfloader");
+-            goto failed;
+-        }
+-
+-        char fakefname[64];
+-        SDL_snprintf(fakefname, sizeof (fakefname), "&FAKESFNAME&%p", SDL_IOFromConstMem(adata->sfdata, adata->sfdatalen));
+-        fluidsynth.fluid_sfloader_set_callbacks(sfloader, SoundFontOpen, SoundFontRead, SoundFontSeek, SoundFontTell, SoundFontClose);
+-        fluidsynth.fluid_synth_add_sfloader(tdata->synth, sfloader);
+-        if (fluidsynth.fluid_synth_sfload(tdata->synth, fakefname, 1) == FLUID_FAILED) {
+-            SDL_SetError("Failed to load FluidSynth soundfont");
+-            goto failed;
+-        }
+-    }
++    tdata->settings = shared_settings;
++    tdata->synth = shared_synth;
++    samplerate = shared_samplerate;
++    fluidsynth.fluid_synth_system_reset(shared_synth);
+ 
+     // libfluidsynth doesn't have an abstract loader mechanism, you have to either give it a file path or the whole thing
+     //  in one memory buffer upfront. Fortunately MIDI files tend to be extremely small, so just slurp it all in.
+@@ -357,6 +394,7 @@
+ 
+     tdata->adata = adata;
+     tdata->freq = (int) samplerate;
++    ++shared_users;
+ 
+     *track_userdata = tdata;
+     return true;
+@@ -367,10 +405,10 @@
+         fluidsynth.fluid_player_stop(tdata->player);
+         fluidsynth.delete_fluid_player(tdata->player);
+     }
+-    if (tdata->synth) {
++    if (tdata->synth && (tdata->synth != shared_synth)) {
+         fluidsynth.delete_fluid_synth(tdata->synth);
+     }
+-    if (tdata->settings) {
++    if (tdata->settings && (tdata->settings != shared_settings)) {
+         fluidsynth.delete_fluid_settings(tdata->settings);
+     }
+     if (buffer && copied) {
+@@ -441,8 +479,7 @@
+     FLUIDSYNTH_TrackData *tdata = (FLUIDSYNTH_TrackData *) track_userdata;
+     fluidsynth.fluid_player_stop(tdata->player);
+     fluidsynth.delete_fluid_player(tdata->player);
+-    fluidsynth.delete_fluid_synth(tdata->synth);
+-    fluidsynth.delete_fluid_settings(tdata->settings);
++    --shared_users;
+     SDL_free(tdata);
+ }
+ 
