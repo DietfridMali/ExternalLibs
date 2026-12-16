@@ -8,7 +8,7 @@ Baut das Qt, das Tailor My Videos und DLE gemeinsam benutzen, nach `ExternalLibs
 sh build-qt.sh
 ```
 
-Baut qtbase und qtsvg 6.12.0 als dynamische Bibliotheken, jedes Mal von Grund auf neu. Fest eingebaut sind xcb-util, OpenSSL (im TLS-Plugin), brotli (QtNetwork), xkbcommon und das FreeType von Qt, jeweils mit versteckten Symbolen. Das Skript braucht tar, make, perl, python3, ninja, bison, gcc-14 und g++-14. Die Lizenztexte der eingebauten Bibliotheken legt es nach `static/qt/licenses`, die Qt-Quellen nach `static/share/qt-src`.
+Baut qtbase und qtsvg 6.12.1 als dynamische Bibliotheken, jedes Mal von Grund auf neu. Fest eingebaut sind xcb-util, OpenSSL (im TLS-Plugin), brotli (QtNetwork), xkbcommon und das FreeType von Qt, jeweils mit versteckten Symbolen. Das Skript braucht tar, make, perl, python3, ninja, bison, gcc-14 und g++-14. Die Lizenztexte der eingebauten Bibliotheken legt es nach `static/qt/licenses`, die Qt-Quellen nach `static/share/qt-src`.
 
 ## macOS
 
